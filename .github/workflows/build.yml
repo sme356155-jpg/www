@@ -1,0 +1,527 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/tirerecorder
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TireRecorder"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.example.tirerecorder'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.tirerecorder"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="ضبط لاستیک"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".RecordingService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/tirerecorder/TireView.java <<'EOF'
+          package com.example.tirerecorder;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.util.AttributeSet;
+          import android.view.View;
+
+          public class TireView extends View {
+
+              private final Paint tirePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint treadPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint hubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint nutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              private boolean recording = false;
+
+              public TireView(Context context, AttributeSet attrs) {
+                  super(context, attrs);
+                  setClickable(true);
+                  setFocusable(true);
+
+                  tirePaint.setColor(Color.parseColor("#1a1a1a"));
+                  tirePaint.setStyle(Paint.Style.FILL);
+
+                  treadPaint.setColor(Color.parseColor("#000000"));
+                  treadPaint.setStyle(Paint.Style.STROKE);
+                  treadPaint.setStrokeWidth(6f);
+
+                  hubPaint.setColor(Color.parseColor("#555555"));
+                  hubPaint.setStyle(Paint.Style.FILL);
+
+                  nutPaint.setColor(Color.parseColor("#2a2a2a"));
+                  nutPaint.setStyle(Paint.Style.FILL);
+
+                  ringPaint.setColor(Color.parseColor("#e53935"));
+                  ringPaint.setStyle(Paint.Style.STROKE);
+                  ringPaint.setStrokeWidth(10f);
+              }
+
+              public void setRecording(boolean r) {
+                  recording = r;
+                  invalidate();
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                  super.onDraw(canvas);
+
+                  float cx = getWidth() / 2f;
+                  float cy = getHeight() / 2f;
+                  float radius = Math.min(getWidth(), getHeight()) / 2f * 0.8f;
+
+                  if (recording) {
+                      canvas.drawCircle(cx, cy, radius + 18f, ringPaint);
+                  }
+
+                  canvas.drawCircle(cx, cy, radius, tirePaint);
+
+                  for (int i = 0; i < 8; i++) {
+                      float r = radius * (0.4f + i * 0.07f);
+                      canvas.drawCircle(cx, cy, r, treadPaint);
+                  }
+
+                  canvas.drawCircle(cx, cy, radius * 0.35f, hubPaint);
+
+                  double angleStep = Math.PI * 2 / 5;
+                  float nutRadius = radius * 0.22f;
+                  float nutSize = radius * 0.05f;
+                  for (int i = 0; i < 5; i++) {
+                      double angle = i * angleStep;
+                      float nx = (float) (cx + nutRadius * Math.cos(angle));
+                      float ny = (float) (cy + nutRadius * Math.sin(angle));
+                      canvas.drawCircle(nx, ny, nutSize, nutPaint);
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/tirerecorder/MainActivity.java <<'EOF'
+          package com.example.tirerecorder;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_PERMISSIONS = 100;
+
+              private TireView tireView;
+              private TextView statusText;
+              private boolean recording = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setBackgroundColor(Color.parseColor("#121212"));
+                  root.setPadding(48, 48, 48, 48);
+
+                  int size = (int) (260 * getResources().getDisplayMetrics().density);
+                  tireView = new TireView(this, null);
+                  LinearLayout.LayoutParams tireParams = new LinearLayout.LayoutParams(size, size);
+                  tireParams.bottomMargin = 48;
+
+                  statusText = new TextView(this);
+                  statusText.setText("برای شروع ضبط، لاستیک رو لمس کن");
+                  statusText.setTextColor(Color.parseColor("#e0e0e0"));
+                  statusText.setTextSize(16);
+                  statusText.setGravity(Gravity.CENTER);
+
+                  root.addView(tireView, tireParams);
+                  root.addView(statusText);
+
+                  setContentView(root);
+
+                  tireView.setOnClickListener(v -> onTireClick());
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  recording = RecordingService.isRecording();
+                  tireView.setRecording(recording);
+                  statusText.setText(recording
+                          ? "در حال ضبط... برای توقف لمس کن"
+                          : "برای شروع ضبط، لاستیک رو لمس کن");
+              }
+
+              private void onTireClick() {
+                  if (recording) {
+                      stopRecording();
+                      return;
+                  }
+
+                  List<String> needed = new ArrayList<>();
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+
+                  if (!needed.isEmpty()) {
+                      requestPermissions(needed.toArray(new String[0]), REQ_PERMISSIONS);
+                      return;
+                  }
+
+                  startRecording();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  super.onRequestPermissionsResult(code, perms, results);
+                  if (code == REQ_PERMISSIONS) {
+                      boolean micGranted = false;
+                      for (int i = 0; i < perms.length; i++) {
+                          if (perms[i].equals(Manifest.permission.RECORD_AUDIO)
+                                  && results[i] == PackageManager.PERMISSION_GRANTED) {
+                              micGranted = true;
+                          }
+                      }
+                      if (micGranted) {
+                          startRecording();
+                      } else {
+                          Toast.makeText(this, "برای ضبط باید اجازه میکروفون بدی", Toast.LENGTH_LONG).show();
+                      }
+                  }
+              }
+
+              private void startRecording() {
+                  Intent intent = new Intent(this, RecordingService.class);
+                  intent.setAction(RecordingService.ACTION_START);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      startForegroundService(intent);
+                  } else {
+                      startService(intent);
+                  }
+                  recording = true;
+                  tireView.setRecording(true);
+                  statusText.setText("در حال ضبط... برای توقف لمس کن");
+              }
+
+              private void stopRecording() {
+                  Intent intent = new Intent(this, RecordingService.class);
+                  intent.setAction(RecordingService.ACTION_STOP);
+                  startService(intent);
+                  recording = false;
+                  tireView.setRecording(false);
+                  statusText.setText("ذخیره شد در پوشه Music/TireRecorder");
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/tirerecorder/RecordingService.java <<'EOF'
+          package com.example.tirerecorder;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.MediaRecorder;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class RecordingService extends Service {
+
+              public static final String ACTION_START = "com.example.tirerecorder.START";
+              public static final String ACTION_STOP = "com.example.tirerecorder.STOP";
+
+              private static final String CHANNEL_ID = "recording_channel";
+              private static final int NOTIF_ID = 1;
+
+              private static RecordingService instance;
+
+              private MediaRecorder recorder;
+              private ParcelFileDescriptor pfd;
+              private Uri currentUri;
+              private boolean recording = false;
+
+              private BroadcastReceiver stopReceiver;
+
+              public static boolean isRecording() {
+                  return instance != null && instance.recording;
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  instance = this;
+                  createNotificationChannel();
+
+                  stopReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          finishRecording();
+                          stopSelf();
+                      }
+                  };
+                  IntentFilter filter = new IntentFilter();
+                  filter.addAction(Intent.ACTION_SHUTDOWN);
+                  filter.addAction(Intent.ACTION_BATTERY_LOW);
+                  registerReceiver(stopReceiver, filter);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      finishRecording();
+                      stopForeground(true);
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  startForeground(NOTIF_ID, buildNotification());
+                  beginRecording();
+                  return START_STICKY;
+              }
+
+              private void beginRecording() {
+                  if (recording) return;
+                  try {
+                      String name = "Recording_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Audio.Media.DISPLAY_NAME, name + ".m4a");
+                      values.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+                      values.put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/TireRecorder");
+                      values.put(MediaStore.Audio.Media.IS_PENDING, 1);
+
+                      currentUri = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values);
+                      pfd = getContentResolver().openFileDescriptor(currentUri, "w");
+
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          recorder = new MediaRecorder(this);
+                      } else {
+                          recorder = new MediaRecorder();
+                      }
+                      recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                      recorder.setAudioEncodingBitRate(128000);
+                      recorder.setAudioSamplingRate(44100);
+                      recorder.setOutputFile(pfd.getFileDescriptor());
+                      recorder.prepare();
+                      recorder.start();
+
+                      recording = true;
+                  } catch (Exception e) {
+                      cleanupFailedRecording();
+                      stopForeground(true);
+                      stopSelf();
+                  }
+              }
+
+              private void finishRecording() {
+                  if (!recording) return;
+                  boolean ok = true;
+                  try {
+                      recorder.stop();
+                  } catch (RuntimeException e) {
+                      ok = false;
+                  }
+                  try {
+                      recorder.release();
+                  } catch (Exception ignored) {
+                  }
+                  recorder = null;
+
+                  try {
+                      if (pfd != null) pfd.close();
+                  } catch (Exception ignored) {
+                  }
+                  pfd = null;
+
+                  if (ok && currentUri != null) {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                      getContentResolver().update(currentUri, values, null, null);
+                  } else if (currentUri != null) {
+                      getContentResolver().delete(currentUri, null, null);
+                  }
+
+                  currentUri = null;
+                  recording = false;
+              }
+
+              private void cleanupFailedRecording() {
+                  if (recorder != null) {
+                      try {
+                          recorder.release();
+                      } catch (Exception ignored) {
+                      }
+                      recorder = null;
+                  }
+                  try {
+                      if (pfd != null) pfd.close();
+                  } catch (Exception ignored) {
+                  }
+                  pfd = null;
+                  if (currentUri != null) {
+                      getContentResolver().delete(currentUri, null, null);
+                      currentUri = null;
+                  }
+                  recording = false;
+              }
+
+              private Notification buildNotification() {
+                  return new Notification.Builder(this, CHANNEL_ID)
+                          .setContentTitle("در حال ضبط صدا")
+                          .setContentText("برنامه در حال ضبط صدا است")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setOngoing(true)
+                          .build();
+              }
+
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel channel = new NotificationChannel(
+                              CHANNEL_ID, "ضبط صدا", NotificationManager.IMPORTANCE_LOW);
+                      NotificationManager manager = getSystemService(NotificationManager.class);
+                      manager.createNotificationChannel(channel);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  finishRecording();
+                  try {
+                      unregisterReceiver(stopReceiver);
+                  } catch (Exception ignored) {
+                  }
+                  instance = null;
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TireRecorder-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
